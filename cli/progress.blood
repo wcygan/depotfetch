@@ -1,0 +1,28 @@
+/// What the user sees while a download runs.
+namespace depotfetch.cli
+
+@derive(Eq, Copy)
+pub enum Output { Bar, Lines, Json, Quiet }
+
+/// `1.4 GB` style sizes, in powers of 1000 as macOS shows them.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let unit: u64 = 1000
+    let names = ["KB", "MB", "GB", "TB"]
+    let i: u64 = 0
+    while i < 3 && bytes / unit >= 1000 {
+        unit *= 1000
+        i += 1
+    }
+    let tenths = (bytes / (unit / 10))
+    if tenths >= 1000 { "${tenths / 10} ${names[i]}" } else { "${tenths / 10}.${tenths % 10} ${names[i]}" }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `45s`, `3m 05s` or `1h 02m`.
+pub fn time_text(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    if seconds < 3600 { return "${seconds / 60}m ${two_digits(seconds % 60)}s" }
+    "${seconds / 3600}h ${two_digits(seconds % 3600 / 60)}m"
+}

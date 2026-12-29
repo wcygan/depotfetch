@@ -1,0 +1,53 @@
+/// Turns one downloaded chunk back into file bytes.
+namespace depotfetch
+
+/// Chunks are 1 MiB in practice; this bounds what a damaged header can make us allocate.
+pub const MAX_CHUNK: u64 = 16_777_216
+
+/// Buffers reused from chunk to chunk.
+pub struct ChunkScratch {
+    priv packed: Vec<u8>
+    priv zstd: std.compress.zstd.DecompressScratch
+    pub plain: Vec<u8>
+}
+
+pub fn ChunkScratch.new() -> ChunkScratch {
+    ChunkScratch { packed: [], zstd: std.compress.zstd.DecompressScratch.new(), plain: [] }
+}
+
+priv fn bad_chunk(detail: str) -> Error { Error.BadChunk { detail: detail.clone() } }
+
+/// Decrypts, unpacks and verifies one chunk into `scratch.plain`. A chunk's name is the SHA-1 of
+/// its contents, so whatever server sent it, the result is what the manifest asked for.
+pub fn decode_chunk(key: DepotKey, sha: [u8; 20], size: u64, sealed: [u8], mut scratch: ChunkScratch) fails { Error } {
+    if size > MAX_CHUNK { fail bad_chunk("chunk is too large") }
+    key.decrypt_into(sealed, mut scratch.packed)?
+    scratch.plain.clear()
+    unpack(scratch.packed, size, mut scratch.zstd, mut scratch.plain)?
+    if scratch.plain.len() != size { fail bad_chunk("wrong size") }
+    if std.crypto.sha1(scratch.plain) != sha { fail bad_chunk("checksum mismatch") }
+}
+
+priv fn unpack(b: [u8], size: u64, mut zstd: std.compress.zstd.DecompressScratch, mut out: Vec<u8>) fails { Error } {
+    if b.len >= 23 && b[0..4] == b"VSZa" {
+        // "VSZa", CRC-32, a Zstandard frame, then CRC-32, size and "zsv".
+        try {
+            let _ = std.compress.zstd.decompress_with_scratch_into(b[8..b.len - 15], size, mut zstd, mut out)?
+        } catch { _ => fail bad_chunk("bad Zstandard data") }
+        return
+    }
+    if b.len >= 22 && b[0..3] == b"VZa" {
+        // "VZa", CRC-32, LZMA properties and data, then CRC-32, size and "zv".
+        if std.bytes.load_u32_le(b, b.len - 6).to_u64() != size { fail bad_chunk("wrong size") }
+        lzma_decode(b[7..12], b[12..b.len - 10], size, mut out)?
+        return
+    }
+    if b.len >= 4 && b[0..4] == b"PK\x03\x04" {
+        try {
+            let archive = zip.Archive.from_bytes(b)?
+            out = archive.bytes_at(0, zip.Options { max_entry_bytes: size, max_inflate_bytes: size })?
+        } catch { _ => fail bad_chunk("bad ZIP data") }
+        return
+    }
+    fail bad_chunk("unknown compression")
+}

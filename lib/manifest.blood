@@ -1,0 +1,146 @@
+/// A depot's file list: every file, and the chunks that make it up.
+namespace depotfetch
+
+priv const PAYLOAD_MAGIC: u32 = 0x71F6_17D0
+priv const METADATA_MAGIC: u32 = 0x1F48_12BE
+priv const END_MAGIC: u32 = 0x32C4_15AB
+priv const FLAG_EXECUTABLE: u64 = 0x20
+priv const FLAG_DIRECTORY: u64 = 0x40
+priv const FLAG_SYMLINK: u64 = 0x200
+
+@derive(Copy)
+pub struct Chunk {
+    pub sha: [u8; 20]
+    /// Where these bytes belong in the file.
+    pub offset: u64
+    pub size: u64
+    /// Bytes on the wire.
+    pub download: u64
+}
+
+pub struct DepotFile {
+    /// Relative, with `/` between folders.
+    pub path: str
+    pub size: u64
+    pub executable: bool
+    pub chunks: Vec<Chunk>
+}
+
+pub struct Manifest {
+    pub files: Vec<DepotFile>
+}
+
+priv fn bad_manifest(detail: str) -> Error { Error.BadManifest { detail: detail.clone() } }
+
+/// Whether `path` stays inside the folder it's joined to.
+pub fn is_safe_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("\0") || path.contains(":") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+pub fn Manifest.parse(data: [u8], key: DepotKey) -> Manifest fails { Error } {
+    let payload: Option<(u64, u64)> = .None
+    let encrypted = false
+    let at: u64 = 0
+    while at + 4 <= data.len {
+        let magic = std.bytes.load_u32_le(data, at)
+        if magic == END_MAGIC { break }
+        if at + 8 > data.len { fail bad_manifest("it ends early") }
+        let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let start = at + 8
+        if len > data.len - start { fail bad_manifest("it ends early") }
+        if magic == PAYLOAD_MAGIC { payload = .Some((start, start + len)) }
+        if magic == METADATA_MAGIC {
+            encrypted = try { read_encrypted_flag(data[start..start + len])? } catch { _ => fail bad_manifest("bad metadata") }
+        }
+        at = start + len
+    }
+    let .Some(span) = payload else { fail bad_manifest("it has no files section") }
+    let body = data[span.0..span.1]
+    let files: Vec<DepotFile> = []
+    let scratch: Vec<u8> = []
+    let r = proto_reader(body)?
+    while proto_next(mut r, body)? is .Some(f) {
+        if f.number() == 1 { read_file(f.payload(body), key, encrypted, mut scratch, mut files)? }
+    }
+    Manifest { files }
+}
+
+priv fn proto_limits() -> proto.Options {
+    proto.Options { max_message_bytes: 1_073_741_824, max_fields: 1_073_741_824, discard_unknown: true }
+}
+
+priv fn proto_reader(b: [u8]) -> proto.Reader fails { Error } {
+    try { proto.Reader.new(b, proto_limits())? } catch { _ => fail bad_manifest("bad message") }
+}
+
+priv fn proto_next(mut r: proto.Reader, b: [u8]) -> Option<proto.Field> fails { Error } {
+    try { r.next(b)? } catch { _ => fail bad_manifest("bad message") }
+}
+
+priv fn read_encrypted_flag(b: [u8]) -> bool fails { proto.Error } {
+    let r = proto.Reader.new(b, proto_limits())?
+    let on = false
+    while r.next(b)? is .Some(f) { if f.number() == 4 { on = r.bool(b, f)? } }
+    on
+}
+
+priv fn read_file(b: [u8], key: DepotKey, encrypted: bool, mut scratch: Vec<u8>, mut files: Vec<DepotFile>) fails { Error } {
+    let file = DepotFile { path: "", size: 0, executable: false, chunks: [] }
+    let raw_name = ""
+    let flags: u64 = 0
+    try {
+        let r = proto.Reader.new(b, proto_limits())?
+        while r.next(b)? is .Some(f) {
+            match f.number() {
+                1 => raw_name = r.string(b, f)?,
+                2 => file.size = r.uint64(b, f)?,
+                3 => flags = r.uint32(b, f)?.to_u64(),
+                6 => file.chunks.push(read_chunk(f.payload(b))?),
+                _ => (),
+            }
+        }
+    } catch { _ => fail bad_manifest("bad file entry") }
+    file.path = if encrypted { decrypt_name(raw_name, key, mut scratch)? } else { raw_name.clone() }.replace("\\", "/")
+    if !is_safe_path(file.path) { fail Error.UnsafePath { path: file.path.clone() } }
+    // Folders are made as files need them. Links are skipped: one could point anywhere.
+    if flags & (FLAG_DIRECTORY | FLAG_SYMLINK) != 0 { return }
+    file.executable = flags & FLAG_EXECUTABLE != 0
+    let covered: u64 = 0
+    for c in file.chunks {
+        if c.size > MAX_CHUNK || c.offset > file.size || c.size > file.size - c.offset { fail bad_manifest("a chunk lies outside its file") }
+        covered += c.size
+    }
+    if covered != file.size { fail bad_manifest("chunks do not add up to ${file.path}") }
+    files.push(move file)
+}
+
+priv fn read_chunk(b: [u8]) -> Chunk fails { proto.Error, Error } {
+    let c = Chunk { sha: [0; 20], offset: 0, size: 0, download: 0 }
+    let r = proto.Reader.new(b, proto_limits())?
+    while r.next(b)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let id = f.payload(b)
+                if id.len != 20 { fail bad_manifest("bad chunk name") }
+                for i in 0..20 { c.sha[i] = id[i] }
+            },
+            3 => c.offset = r.uint64(b, f)?,
+            4 => c.size = r.uint32(b, f)?.to_u64(),
+            5 => c.download = r.uint32(b, f)?.to_u64(),
+            _ => (),
+        }
+    }
+    c
+}
+
+priv fn decrypt_name(sealed: str, key: DepotKey, mut scratch: Vec<u8>) -> str fails { Error } {
+    let compact = sealed.replace("\n", "").replace("\r", "")
+    let bytes = try { std.enc.base64_decode_vec(compact, .Standard)? } catch { _ => fail bad_manifest("bad file name") }
+    key.decrypt_into(bytes, mut scratch)?
+    while scratch.len() > 0 && scratch[scratch.len() - 1] == 0 { scratch.truncate(scratch.len() - 1) }
+    try { std.text.from_utf8_slice(scratch)? } catch { _ => fail bad_manifest("bad file name") }
+}

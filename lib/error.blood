@@ -1,0 +1,42 @@
+namespace depotfetch
+
+@derive(Eq)
+pub enum Error {
+    BadKey
+    BadCiphertext
+    BadChunk { detail: str }
+    BadManifest { detail: str }
+    /// A manifest named a file outside the output folder.
+    UnsafePath { path: str }
+    /// Valve answered with a failure code.
+    Refused { what: str, code: u64 }
+    NotFound { what: str }
+    Network { detail: str }
+    Disk { detail: str }
+    SeveralDepots { app: u32 }
+    Cancelled
+}
+
+impl Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .BadKey => s.push("Valve sent a decryption key of the wrong size"),
+            .BadCiphertext => s.push("the data did not decrypt; the key may be wrong"),
+            .BadChunk { detail } => s.push("damaged download: $detail"),
+            .BadManifest { detail } => s.push("the file list is damaged: $detail"),
+            .UnsafePath { path } => s.push("refusing to write outside the output folder: $path"),
+            .Refused { what, code } => s.push("Valve refused $what (result $code)${refusal_hint(code)}"),
+            .NotFound { what } => s.push("not found: $what"),
+            .Network { detail } => s.push("network problem: $detail"),
+            .Disk { detail } => s.push("disk problem: $detail"),
+            .SeveralDepots { app } => s.push("app $app has several depots; choose one"),
+            .Cancelled => s.push("stopped"),
+        }
+    }
+}
+
+priv fn refusal_hint(code: u64) -> str {
+    if code == 5 || code == 15 { ": this content needs an account that owns it, and only anonymous downloads are supported" }
+    else if code == 84 { ": too many requests, wait a few minutes" }
+    else { "" }
+}

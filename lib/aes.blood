@@ -1,0 +1,182 @@
+/// AES-256 decryption for depot content. Depot keys are handed to anyone who asks Valve for them,
+/// so this uses lookup tables for speed. Don't reuse it for real secrets: its timing depends on
+/// the data.
+namespace depotfetch
+
+pub const AES_BLOCK: u64 = 16
+
+/// An expanded AES-256 decryption key with its tables.
+pub struct DepotKey {
+    priv round_keys: [u32; 60]
+    priv tables: [u32; 1024]
+    priv inverse: [u8; 256]
+}
+
+@overflow(wrap)
+priv fn gf_double(x: u32) -> u32 {
+    ((x << 1u32) ^ (if x & 0x80u32 != 0 { 0x1bu32 } else { 0u32 })) & 0xffu32
+}
+
+priv fn gf_mul(a: u32, b: u32) -> u32 {
+    let acc: u32 = 0
+    let x: u32 = a
+    let y: u32 = b
+    while y != 0 {
+        if y & 1 != 0 { acc = acc ^ x }
+        x = gf_double(x)
+        y = y >> 1u32
+    }
+    acc
+}
+
+@inline
+@overflow(wrap)
+priv fn rotr(x: u32, n: u32) -> u32 { (x >> n) | (x << (32u32 - n)) }
+
+/// The forward S-box, from its definition: a GF(2^8) inverse, then an affine map.
+priv fn make_sbox() -> [u8; 256] {
+    let sbox: [u8; 256] = [0; 256]
+    // `p` walks every nonzero element as a power of 3, while `q` walks the inverses.
+    let p: u32 = 1
+    let q: u32 = 1
+    loop {
+        p = p ^ gf_double(p)
+        q = gf_mul(q, 0xf6)
+        let x = q ^ (q << 1u32) ^ (q << 2u32) ^ (q << 3u32) ^ (q << 4u32)
+        sbox[p.to_u64()] = (((x ^ (x >> 8u32)) & 0xffu32) ^ 0x63u32).to_u8()
+        if p == 1 { break }
+    }
+    sbox[0] = 0x63
+    sbox
+}
+
+priv fn sub_word(sbox: [u8; 256], w: u32) -> u32 {
+    (sbox[(w >> 24u32).to_u64()].to_u32() << 24u32)
+        | (sbox[((w >> 16u32) & 0xffu32).to_u64()].to_u32() << 16u32)
+        | (sbox[((w >> 8u32) & 0xffu32).to_u64()].to_u32() << 8u32)
+        | sbox[(w & 0xffu32).to_u64()].to_u32()
+}
+
+pub fn DepotKey.new(key: [u8]) -> DepotKey fails { Error } {
+    if key.len != 32 { fail Error.BadKey }
+    let sbox = make_sbox()
+    let k = DepotKey { round_keys: [0; 60], tables: [0; 1024], inverse: [0; 256] }
+    for i in 0..256 { k.inverse[sbox[i].to_u64()] = i.to_u8() }
+    for i in 0..256 {
+        let s = k.inverse[i].to_u32()
+        let word = (gf_mul(s, 14) << 24u32) | (gf_mul(s, 9) << 16u32) | (gf_mul(s, 13) << 8u32) | gf_mul(s, 11)
+        k.tables[i] = word
+        k.tables[256 + i] = rotr(word, 8)
+        k.tables[512 + i] = rotr(word, 16)
+        k.tables[768 + i] = rotr(word, 24)
+    }
+    let forward: [u32; 60] = [0; 60]
+    for i in 0..8 { forward[i] = std.bytes.load_u32_be(key, i * 4) }
+    let rcon: u32 = 1
+    for i in 8..60 {
+        let t = forward[i - 1]
+        if i % 8 == 0 {
+            t = sub_word(sbox, rotr(t, 24)) ^ (rcon << 24u32)
+            rcon = gf_double(rcon)
+        } else if i % 8 == 4 {
+            t = sub_word(sbox, t)
+        }
+        forward[i] = forward[i - 8] ^ t
+    }
+    // Decryption runs the rounds backwards, with InvMixColumns folded into the middle keys.
+    for round in 0..15 {
+        for col in 0..4 {
+            let w = forward[(14 - round) * 4 + col]
+            if round > 0 && round < 14 {
+                w = k.tables[sbox[(w >> 24u32).to_u64()].to_u64()]
+                    ^ k.tables[256 + sbox[((w >> 16u32) & 0xffu32).to_u64()].to_u64()]
+                    ^ k.tables[512 + sbox[((w >> 8u32) & 0xffu32).to_u64()].to_u64()]
+                    ^ k.tables[768 + sbox[(w & 0xffu32).to_u64()].to_u64()]
+            }
+            k.round_keys[round * 4 + col] = w
+        }
+    }
+    k
+}
+
+@inline
+priv fn DepotKey.mix(k: DepotKey, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    k.tables[(a >> 24u32).to_u64()]
+        ^ k.tables[256 + ((b >> 16u32) & 0xffu32).to_u64()]
+        ^ k.tables[512 + ((c >> 8u32) & 0xffu32).to_u64()]
+        ^ k.tables[768 + (d & 0xffu32).to_u64()]
+}
+
+@inline
+priv fn DepotKey.last(k: DepotKey, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (k.inverse[(a >> 24u32).to_u64()].to_u32() << 24u32)
+        | (k.inverse[((b >> 16u32) & 0xffu32).to_u64()].to_u32() << 16u32)
+        | (k.inverse[((c >> 8u32) & 0xffu32).to_u64()].to_u32() << 8u32)
+        | k.inverse[(d & 0xffu32).to_u64()].to_u32()
+}
+
+fn DepotKey.block(k: DepotKey, s: [u32; 4]) -> [u32; 4] {
+    let a = s[0] ^ k.round_keys[0]
+    let b = s[1] ^ k.round_keys[1]
+    let c = s[2] ^ k.round_keys[2]
+    let d = s[3] ^ k.round_keys[3]
+    let r: u64 = 4
+    while r < 56 {
+        let na = k.mix(a, d, c, b) ^ k.round_keys[r]
+        let nb = k.mix(b, a, d, c) ^ k.round_keys[r + 1]
+        let nc = k.mix(c, b, a, d) ^ k.round_keys[r + 2]
+        let nd = k.mix(d, c, b, a) ^ k.round_keys[r + 3]
+        a = na
+        b = nb
+        c = nc
+        d = nd
+        r += 4
+    }
+    [
+        k.last(a, d, c, b) ^ k.round_keys[56],
+        k.last(b, a, d, c) ^ k.round_keys[57],
+        k.last(c, b, a, d) ^ k.round_keys[58],
+        k.last(d, c, b, a) ^ k.round_keys[59],
+    ]
+}
+
+@inline
+fn load_block(data: [u8], at: u64) -> [u32; 4] {
+    [
+        std.bytes.load_u32_be(data, at),
+        std.bytes.load_u32_be(data, at + 4),
+        std.bytes.load_u32_be(data, at + 8),
+        std.bytes.load_u32_be(data, at + 12),
+    ]
+}
+
+@inline
+priv fn store_word(mut dst: [u8], at: u64, w: u32) {
+    dst[at] = (w >> 24u32).to_u8()
+    dst[at + 1] = ((w >> 16u32) & 0xffu32).to_u8()
+    dst[at + 2] = ((w >> 8u32) & 0xffu32).to_u8()
+    dst[at + 3] = (w & 0xffu32).to_u8()
+}
+
+/// Decrypts Valve's envelope into `out`, replacing what it held. The first block is the CBC
+/// starting value, itself encrypted on its own; the rest is CBC with PKCS#7 padding.
+pub fn DepotKey.decrypt_into(k: DepotKey, data: [u8], mut out: Vec<u8>) fails { Error } {
+    if data.len < 32 || data.len % AES_BLOCK != 0 { fail Error.BadCiphertext }
+    let n = data.len - AES_BLOCK
+    out.clear()
+    let _ = out.write_spare_u8(n) { mut w => w.fill(0, n) }
+    let dst = out.items.slice_u8_mut(0, n)
+    let previous = k.block(load_block(data, 0))
+    let at: u64 = 0
+    while at < n {
+        let sealed = load_block(data, at + AES_BLOCK)
+        let plain = k.block(sealed)
+        for i in 0..4 { store_word(mut dst, at + i * 4, plain[i] ^ previous[i]) }
+        previous = sealed
+        at += AES_BLOCK
+    }
+    let pad = dst[n - 1].to_u64()
+    if pad == 0 || pad > AES_BLOCK { fail Error.BadCiphertext }
+    for i in 0..pad { if dst[n - 1 - i].to_u64() != pad { fail Error.BadCiphertext } }
+    out.truncate(n - pad)
+}

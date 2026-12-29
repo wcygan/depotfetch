@@ -1,0 +1,220 @@
+/// Downloads files from Valve's servers without Steam or an account.
+namespace depotfetch.cli
+
+priv const VERSION: str = "0.1.0"
+priv const HELP: str = """
+depotfetch: download free Steam content without Steam or an account
+
+  depotfetch info APP                 show an app's depots and their sizes
+  depotfetch list APP [PATTERN...]    list files
+  depotfetch get APP [PATTERN...]     download files
+
+Patterns match whole paths; * matches anything, folders included. With no pattern, every file
+is meant. Run the same `get` again to resume it, or to update to the newest version.
+
+Options
+  -d, --depot ID       which depot (needed when the app has several)
+  -o, --out DIR        where to put files (default: the current folder)
+  -m, --manifest ID    an older version instead of the newest
+  -b, --branch NAME    default: public
+  -j, --jobs N         downloads at once (default: 8)
+      --json           print progress as JSON lines
+  -q, --quiet          print only errors
+  -h, --help           show this help
+      --version        show the version
+
+Example
+  depotfetch get 730 -d 2347770 -o cs2 'game/csgo/maps/de_*.vpk'
+"""
+
+pub struct Options {
+    pub command: str
+    pub app: u32
+    pub patterns: Vec<str>
+    pub depot: u32
+    pub out: str
+    pub manifest: u64
+    pub branch: str
+    pub jobs: u64
+    pub output: Output
+}
+
+pub struct Usage { pub detail: str }
+
+priv fn usage(detail: str) -> Usage { Usage { detail: detail.clone() } }
+
+priv fn number(text: str, what: str, max: u64) -> u64 fails { Usage } {
+    let n = try { std.num.parse_u64(text)? } catch { _ => fail usage("$what must be a number, not \"$text\"") }
+    if n == 0 || n > max { fail usage("$what is out of range: $text") }
+    n
+}
+
+pub fn parse_options(args: [str]) -> Options fails { Usage } {
+    let o = Options { command: "", app: 0, patterns: [], depot: 0, out: ".", manifest: 0, branch: "public", jobs: 8, output: .Bar }
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i].clone()
+        i += 1
+        if a == "--json" { o.output = .Json } else if a == "-q" || a == "--quiet" { o.output = .Quiet } else if a.starts_with("-") && a.len() > 1 {
+            let known: Vec<str> = ["-d", "--depot", "-o", "--out", "-m", "--manifest", "-b", "--branch", "-j", "--jobs"]
+            if !known.contains(a) { fail usage("unknown option $a; see depotfetch --help") }
+            if i >= args.len { fail usage("$a needs a value") }
+            let v = args[i].clone()
+            i += 1
+            match a {
+                "-d" | "--depot" => o.depot = number(v, "the depot", 4_294_967_295)?.to_u32(),
+                "-o" | "--out" => o.out = v,
+                "-m" | "--manifest" => o.manifest = number(v, "the manifest", std.u64.MAX)?,
+                "-b" | "--branch" => o.branch = v,
+                _ => o.jobs = number(v, "--jobs", 64)?,
+            }
+        } else { words.push(a) }
+    }
+    if words.len() < 2 { fail usage("say what to do and with which app; see depotfetch --help") }
+    if words[0] != "info" && words[0] != "list" && words[0] != "get" { fail usage("unknown command \"${words[0]}\"; see depotfetch --help") }
+    o.command = words[0].clone()
+    o.app = number(words[1], "the app", 4_294_967_295)?.to_u32()
+    o.patterns = words.slice(2, words.len())
+    o
+}
+
+priv fn info_text(info: depotfetch.Vdf, o: Options) -> str {
+    let name = if info.children.len() > 0 { info.children[0].text(["common", "name"]) } else { "" }
+    let s = "$name (app ${o.app})\n\n     depot    installed     download  system\n"
+    for d in depotfetch.depots(info) {
+        let size = std.num.parse_u64(d.text(["manifests", o.branch.clone(), "size"])) ?? 0
+        if size == 0 { continue }
+        let download = std.num.parse_u64(d.text(["manifests", o.branch.clone(), "download"])) ?? 0
+        let system = d.text(["config", "oslist"])
+        s.push("${pad(d.key, 10)} ${pad(size_text(size), 12)} ${pad(size_text(download), 12)}  ${if system.is_empty() { "any" } else { system }}\n")
+    }
+    s
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = ""
+    for _i in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+priv fn print(s: str) needs { std.sys.Stdio } fails { depotfetch.Error } {
+    try { std.sys.Stdio.write_out(s)? } catch { e => fail depotfetch.Error.Disk { detail: "$e" } }
+}
+
+/// The files the user meant, as indexes into `d.files`.
+priv fn selected(d: depotfetch.Depot, o: Options) -> Vec<u64> fails { depotfetch.Error } {
+    let out: Vec<u64> = []
+    for i in 0..d.files.len() {
+        let path = d.files[i].path
+        if o.patterns.is_empty() || o.patterns.any({ p => matches(p, path) }) { out.push(i) }
+    }
+    if out.is_empty() { fail depotfetch.Error.NotFound { what: "any file matching ${std.text.join(o.patterns, ", ")}" } }
+    out
+}
+
+priv fn run(o: Options)
+    needs { http.Client, http.HostLookup, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { depotfetch.Error } {
+    if o.command == "info" {
+        let session = depotfetch.Session.open()?
+        let info = try session.app_info(o.app)
+        session.close()
+        print(info_text(info?, o))?
+        return
+    }
+    let started = std.sys.Clock.now()
+    let d = depotfetch.Depot.open(depotfetch.Source { app: o.app, depot: o.depot, manifest: o.manifest, branch: o.branch.clone() })?
+    let files = selected(d, o)?
+    let bytes: u64 = 0
+    for f in files { bytes += d.files[f].size }
+    if o.command == "list" {
+        let text = ""
+        for f in files { text.push("${pad(size_text(d.files[f].size), 9)}  ${d.files[f].path}\n") }
+        text.push("${pad(size_text(bytes), 9)}  in ${files.len()} files\n")
+        print(text)?
+        return
+    }
+    let plan = d.plan_files(files, o.out, std.num.max(std.tasks.Tasks.width(), 1))?
+    let output: Output = if o.output == .Bar && !std.sys.Stdio.is_tty(2) { .Lines } else { o.output }
+    let downloading = std.sys.Clock.now()
+    let every: u64 = if output == .Lines { 5_000_000_000 } else { 100_000_000 }
+    let shown: u64 = 0
+    let result = try d.run(plan, o.jobs, std.sync.Atomic.new(0)) { received =>
+        let now = std.sys.Clock.now()
+        if output != .Quiet && (now - shown >= every || received == plan.missing) {
+            shown = now
+            show(output, plan, received, (now - downloading) / 1_000_000)
+        }
+    }
+    if output == .Bar { show_error("\r\x1b[K") }
+    result?
+    let seconds = (std.sys.Clock.now() - started) / 1_000_000_000
+    match output {
+        .Json => print("{\"event\":\"done\",\"depot\":${d.id},\"manifest\":\"${d.manifest}\",\"files\":${files.len()},\"bytes\":$bytes,\"downloaded\":${plan.missing}}\n")?,
+        .Quiet => (),
+        _ => print(if plan.is_complete() { "Already up to date: ${files.len()} files, ${size_text(bytes)}\n" }
+            else { "Downloaded ${size_text(plan.missing)} in ${time_text(seconds)}: ${files.len()} files, ${size_text(bytes)}\n" })?,
+    }
+}
+
+priv fn show(output: Output, plan: depotfetch.Plan, received: u64, millis: u64) needs { std.sys.Stdio } {
+    let done = plan.reused + received
+    let total = plan.reused + plan.missing
+    let speed = received * 1000 / std.num.max(millis, 1)
+    let left = if speed > 0 && millis > 1000 { time_text((total - done) / speed) } else { "" }
+    match output {
+        .Json => {
+            let line = "{\"event\":\"progress\",\"done\":$done,\"total\":$total,\"bytes_per_second\":$speed}\n"
+            // A reader that went away shouldn't stop the download.
+            let _ = try std.sys.Stdio.write_out(line)
+        },
+        .Bar => show_error(bar_text(done, total, speed, left)),
+        _ => show_error("${percent(done, total)}%  ${size_text(done)} of ${size_text(total)}  ${size_text(speed)}/s  $left\n"),
+    }
+}
+
+priv fn show_error(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(s) }
+
+priv fn percent(done: u64, total: u64) -> u64 { if total == 0 { 100 } else { done * 100 / total } }
+
+priv fn bar_text(done: u64, total: u64, speed: u64, left: str) -> str {
+    let s = "\r\x1b[K"
+    let filled = percent(done, total) * 24 / 100
+    for i in 0..24 { s.push(if i < filled { "█" } else { "░" }) }
+    s.push(" ${percent(done, total)}%  ${size_text(done)} of ${size_text(total)}  ${size_text(speed)}/s")
+    if !left.is_empty() { s.push("  $left left") }
+    s
+}
+
+pub fn main() -> u8 {
+    let config = http.ClientReactorConfig { max_idle_per_host: 64, max_idle_total: 128, read_chunk_bytes: 262_144 }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config) } {
+        let args = std.os.args()
+        try {
+            if args.is_empty() || args.contains("-h") || args.contains("--help") {
+                print(HELP)?
+                return 0
+            }
+            if args.contains("--version") {
+                print("depotfetch $VERSION\n")?
+                return 0
+            }
+            run(parse_options(args)?)?
+            0
+        } catch {
+            Usage { detail } => {
+                std.sys.Stdio.eprintln("depotfetch: $detail")
+                2
+            },
+            depotfetch.Error.SeveralDepots { app } => {
+                std.sys.Stdio.eprintln("depotfetch: app $app has several depots; pick one with --depot (depotfetch info $app lists them)")
+                2
+            },
+            e => {
+                std.sys.Stdio.eprintln("depotfetch: $e")
+                1
+            },
+        }
+    }
+}

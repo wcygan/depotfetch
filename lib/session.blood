@@ -1,0 +1,270 @@
+/// An anonymous conversation with one of Valve's connection servers. No Steam client, account or
+/// password is involved. Message layouts come from the public-domain definitions at
+/// github.com/SteamDatabase/Protobufs.
+namespace depotfetch
+
+priv const MSG_MULTI: u32 = 1
+priv const MSG_SERVICE_RESPONSE: u32 = 147
+priv const MSG_SERVICE_CALL: u32 = 151
+priv const MSG_LOGGED_OFF: u32 = 757
+priv const MSG_LOGON_RESPONSE: u32 = 751
+priv const MSG_DEPOT_KEY: u32 = 5438
+priv const MSG_DEPOT_KEY_RESPONSE: u32 = 5439
+priv const MSG_LOGON: u32 = 5514
+priv const MSG_APP_INFO: u32 = 8903
+priv const MSG_APP_INFO_RESPONSE: u32 = 8904
+priv const MSG_HELLO: u32 = 9805
+/// Marks a message whose header is Protobuf.
+priv const PROTO_FLAG: u32 = 0x8000_0000
+
+priv const PROTOCOL_VERSION: u32 = 65_580
+/// Account type 10 (anonymous) in the public universe, before the server assigns a number.
+priv const ANONYMOUS_ID: u64 = (1 << 56) | (10 << 52)
+priv const RESULT_OK: u64 = 1
+priv const REPLY_NS: u64 = 20_000_000_000
+priv const MAX_MESSAGE: u64 = 67_108_864
+
+priv struct Incoming {
+    priv kind: u32
+    priv job: u64
+    priv result: u64
+    priv steam_id: u64
+    priv session: i32
+    priv body: Vec<u8>
+}
+
+pub struct Session {
+    priv ws: http.WsConn
+    priv steam_id: u64
+    priv session: i32
+    priv jobs: u64
+    priv inbox: Vec<Incoming>
+}
+
+@derive(std.Json)
+priv struct ServerListReply { priv response: ServerList }
+@derive(std.Json)
+priv struct ServerList { priv serverlist: Vec<ConnectionServer> }
+@derive(std.Json)
+priv struct ConnectionServer {
+    priv endpoint: str
+    priv type: str
+}
+
+priv fn get_bytes(url: str, max: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    try {
+        let r = http.Client.execute(http.ClientRequest.get(url).with_max_response_bytes(max))?.filter_status_ok()?
+        std.slice.to_vec(r.bytes())
+    } catch { e => fail Error.Network { detail: client_error(e) } }
+}
+
+pub fn client_error(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => "$kind",
+        .Response { status, .. } => "the server answered $status",
+    }
+}
+
+/// Connects and signs in anonymously, trying a few servers in Valve's order of preference.
+pub fn Session.open() -> Session
+    needs { http.Client, http.HostLookup, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    // Without a cell, Valve finds the nearest servers itself. `cellid=0` can mean another continent.
+    let text = get_bytes("https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/", 1_048_576)?
+    let listed = try { std.json.decode<ServerListReply>(std.text.from_utf8_slice(text)?)? } catch {
+        _ => fail Error.Network { detail: "Valve's server list was unreadable" },
+    }
+    let last = Error.Network { detail: "Valve listed no servers" }
+    let tried: u64 = 0
+    for s in listed.response.serverlist {
+        if s.type != "websockets" { continue }
+        if tried == 4 { break }
+        tried += 1
+        match try Session.connect(s.endpoint) {
+            .Ok(session) => return session,
+            .Err(e) => last = e,
+        }
+    }
+    fail last
+}
+
+priv fn Session.connect(endpoint: str) -> Session
+    needs { http.HostLookup, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE }
+    let ws = try {
+        http.WsConn.connect("wss://$endpoint/cmsocket/", [], .None, http.WsDialConfig { client: limits })?
+    } catch { e => fail Error.Network { detail: "$e" } }
+    let s = Session { ws, steam_id: ANONYMOUS_ID, session: 0, jobs: 0, inbox: [] }
+    match try s.logon() {
+        .Ok(_) => s,
+        .Err(e) => {
+            s.close()
+            fail e
+        },
+    }
+}
+
+priv fn Session.logon(mut s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let hello = proto.Writer.new()
+    hello.uint32(1, PROTOCOL_VERSION)
+    let _ = s.send(MSG_HELLO, "", hello.view_of())?
+    let logon = proto.Writer.new()
+    logon.uint32(1, PROTOCOL_VERSION)
+    logon.string(6, "english")
+    let _ = s.send(MSG_LOGON, "", logon.view_of())?
+    let reply = s.wait(MSG_LOGON_RESPONSE, .None)?
+    expect_ok("the anonymous sign-in", first_number(reply.body, 1)?)?
+    s.steam_id = reply.steam_id
+    s.session = reply.session
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Session { ws, .. } = move s
+    ws.abort()
+}
+
+priv fn Session.send(mut s: Session, kind: u32, method: str, body: [u8]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.jobs += 1
+    let head = proto.Writer.new()
+    head.fixed64(1, s.steam_id)
+    head.int32(2, s.session)
+    head.fixed64(10, s.jobs)
+    head.string(12, method)
+    let wire = std.bytes.Bytes.new()
+    wire.push_u32_le(kind | PROTO_FLAG)
+    wire.push_u32_le(head.len().to_u32())
+    wire.push_bytes(head.view_of())
+    wire.push_bytes(body)
+    try { s.ws.send_binary(wire, std.sys.Clock.now() + REPLY_NS)? } catch { e => fail Error.Network { detail: "$e" } }
+    s.jobs
+}
+
+/// The next message of `kind`, answering job `job` if given. Others wait their turn.
+priv fn Session.wait(mut s: Session, kind: u32, job: Option<u64>) -> Incoming
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + REPLY_NS
+    let seen: u64 = 0
+    loop {
+        while seen < s.inbox.len() {
+            if s.inbox[seen].kind == kind && (job ?? s.inbox[seen].job) == s.inbox[seen].job { return try { s.inbox.remove(seen)? } catch { _ => fail bad_message() } }
+            if s.inbox[seen].kind == MSG_LOGGED_OFF { fail Error.Network { detail: "Valve ended the session" } }
+            seen += 1
+        }
+        let event = try { s.ws.next_event(deadline)? } catch { e => fail Error.Network { detail: "$e" } }
+        match event {
+            .Some(.Message(.Binary(b))) => unpack_message(b, 0, mut s.inbox)?,
+            .Some(.Closed(_)) | .None => fail Error.Network { detail: "Valve closed the connection" },
+            _ => (),
+        }
+    }
+}
+
+priv fn bad_message() -> Error { Error.Network { detail: "Valve sent an unreadable message" } }
+
+/// Adds the message in `b` to `inbox`; a "multi" message holds several, usually gzipped.
+priv fn unpack_message(b: [u8], depth: u64, mut inbox: Vec<Incoming>) fails { Error } {
+    if b.len < 8 || depth > 4 { fail bad_message() }
+    let raw = std.bytes.load_u32_le(b, 0)
+    // Everything this program asks for is answered in Protobuf.
+    if raw & PROTO_FLAG == 0 { return }
+    let head_len = std.bytes.load_u32_le(b, 4).to_u64()
+    if head_len > b.len - 8 { fail bad_message() }
+    let head = b[8..8 + head_len]
+    let body = b[8 + head_len..b.len]
+    let m = Incoming { kind: raw & 0x7fff_ffff, job: 0, result: RESULT_OK, steam_id: 0, session: 0, body: [] }
+    if m.kind != MSG_MULTI {
+        try {
+            let r = proto.Reader.new(head, proto_limits())?
+            while r.next(head)? is .Some(f) {
+                match f.number() {
+                    1 => m.steam_id = r.fixed64(head, f)?,
+                    2 => m.session = r.int32(head, f)?,
+                    11 => m.job = r.fixed64(head, f)?,
+                    13 => m.result = r.uint64(head, f)?,
+                    _ => (),
+                }
+            }
+        } catch { _ => fail bad_message() }
+        m.body = std.slice.to_vec(body)
+        inbox.push(move m)
+        return
+    }
+    let packed = first_bytes(body, 2)?
+    let plain = if first_number(body, 1)? == 0 { move packed } else {
+        try { std.compress.gzip.decompress(packed, MAX_MESSAGE)? } catch { _ => fail bad_message() }
+    }
+    let at: u64 = 0
+    while at + 4 <= plain.len() {
+        let n = std.bytes.load_u32_le(plain, at).to_u64()
+        at += 4
+        if n > plain.len() - at { fail bad_message() }
+        unpack_message(plain[at..at + n], depth + 1, mut inbox)?
+        at += n
+    }
+}
+
+/// The first varint field `number` in `b`, or 0.
+priv fn first_number(b: [u8], number: u32) -> u64 fails { Error } {
+    try {
+        let r = proto.Reader.new(b, proto_limits())?
+        while r.next(b)? is .Some(f) { if f.number() == number { return r.uint64(b, f)? } }
+        0
+    } catch { _ => fail bad_message() }
+}
+
+/// The first length-delimited field `number` in `b`, or nothing.
+priv fn first_bytes(b: [u8], number: u32) -> Vec<u8> fails { Error } {
+    try {
+        let r = proto.Reader.new(b, proto_limits())?
+        while r.next(b)? is .Some(f) { if f.number() == number { return r.bytes(b, f)? } }
+        []
+    } catch { _ => fail bad_message() }
+}
+
+priv fn expect_ok(what: str, code: u64) fails { Error } {
+    if code != RESULT_OK { fail Error.Refused { what: what.clone(), code } }
+}
+
+/// Everything Valve publishes about an app: its name, depots and current versions.
+pub fn Session.app_info(mut s: Session, app: u32) -> Vdf needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let one = proto.Writer.new()
+    one.uint32(1, app)
+    let ask = proto.Writer.new()
+    ask.message(2, one.view_of())
+    let job = s.send(MSG_APP_INFO, "", ask.view_of())?
+    let reply = s.wait(MSG_APP_INFO_RESPONSE, .Some(job))?
+    let text = first_bytes(first_bytes(reply.body, 1)?, 5)?
+    if text.is_empty() { fail Error.NotFound { what: "public information about app $app" } }
+    while text.len() > 0 && text[text.len() - 1] == 0 { text.truncate(text.len() - 1) }
+    Vdf.parse(std.text.from_utf8_lossy(text))?
+}
+
+/// Asks for a depot's key without waiting; `read_depot_key` takes the returned job.
+pub fn Session.ask_depot_key(mut s: Session, app: u32, depot: u32) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ask = proto.Writer.new()
+    ask.uint32(1, depot)
+    ask.uint32(2, app)
+    s.send(MSG_DEPOT_KEY, "", ask.view_of())?
+}
+
+pub fn Session.read_depot_key(mut s: Session, job: u64) -> DepotKey needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let reply = s.wait(MSG_DEPOT_KEY_RESPONSE, .Some(job))?
+    expect_ok("the depot's key", first_number(reply.body, 1)?)?
+    DepotKey.new(first_bytes(reply.body, 3)?)?
+}
+
+/// A short-lived permit to download one manifest.
+pub fn Session.manifest_code(mut s: Session, app: u32, depot: u32, manifest: u64, branch: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ask = proto.Writer.new()
+    ask.uint32(1, app)
+    ask.uint32(2, depot)
+    ask.uint64(3, manifest)
+    ask.string(4, branch)
+    let job = s.send(MSG_SERVICE_CALL, "ContentServerDirectory.GetManifestRequestCode#1", ask.view_of())?
+    let reply = s.wait(MSG_SERVICE_RESPONSE, .Some(job))?
+    expect_ok("manifest $manifest", reply.result)?
+    let code = first_number(reply.body, 1)?
+    if code == 0 { fail Error.Refused { what: "manifest $manifest", code: 15 } }
+    code
+}

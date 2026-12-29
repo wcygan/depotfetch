@@ -1,0 +1,97 @@
+/// One version of one depot, ready to download from.
+namespace depotfetch
+
+pub struct Source {
+    pub app: u32
+    /// 0 picks the app's only depot, and fails if it has several.
+    pub depot: u32 = 0
+    /// 0 is the newest.
+    pub manifest: u64 = 0
+    pub branch: str = "public"
+}
+
+pub struct Depot {
+    pub id: u32
+    pub manifest: u64
+    pub files: Vec<DepotFile>
+    priv key: DepotKey
+    priv hosts: Vec<str>
+}
+
+/// For tests: a depot that never talked to Valve.
+fn Depot.offline(id: u32, move files: Vec<DepotFile>, move key: DepotKey, move hosts: Vec<str>) -> Depot {
+    Depot { id, manifest: 0, files, key, hosts }
+}
+
+fn Depot.chunk(d: Depot, p: Part) -> Chunk { d.files[p.file.to_u64()].chunks[p.chunk.to_u64()] }
+
+pub fn Depot.file_index(d: Depot, path: str) -> Option<u64> {
+    for i in 0..d.files.len() { if d.files[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Adds the parts of file `file` that hold any of the `len` bytes from `offset`.
+pub fn Depot.parts_in_range(d: Depot, file: u64, offset: u64, len: u64, mut out: Vec<Part>) {
+    let chunks = d.files[file].chunks.view_of()
+    for i in 0..chunks.len {
+        let c = chunks[i]
+        if c.offset < offset + len && offset < c.offset + c.size { out.push(Part { file: file.to_u32(), chunk: i.to_u32() }) }
+    }
+}
+
+/// Signs in anonymously, finds the version asked for and reads its file list.
+pub fn Depot.open(s: Source) -> Depot
+    needs { http.Client, http.HostLookup, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    // The server list doesn't depend on the session, so fetch both at once.
+    scope {
+        let asked = fork { content_hosts()? }
+        let signed = try sign_in(s)
+        let listed = std.tasks.Task.join(move asked)
+        let (picked, key, code) = signed?
+        let hosts = listed?
+        let list = fetch_manifest(hosts, picked.0, picked.1, code, key)?
+        let Manifest { files } = move list
+        Depot { id: picked.0, manifest: picked.1, files, key, hosts }
+    }
+}
+
+/// Everything that needs a session: the version to fetch, its key and its permit.
+priv fn sign_in(s: Source) -> ((u32, u64), DepotKey, u64)
+    needs { http.Client, http.HostLookup, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session = Session.open()?
+    let got = try {
+        let early: Option<u64> = if s.depot != 0 { .Some(session.ask_depot_key(s.app, s.depot)?) } else { .None }
+        let picked = if s.depot != 0 && s.manifest != 0 { (s.depot, s.manifest) } else { choose_depot(session.app_info(s.app)?, s)? }
+        let job = if early is .Some(j) { j } else { session.ask_depot_key(s.app, picked.0)? }
+        let key = session.read_depot_key(job)?
+        let code = session.manifest_code(s.app, picked.0, picked.1, s.branch)?
+        (picked, key, code)
+    }
+    session.close()
+    got?
+}
+
+/// What the caller asked for, or the only choice there is.
+fn choose_depot(info: Vdf, s: Source) -> (u32, u64) fails { Error } {
+    let found: Vec<(u32, u64)> = []
+    for d in depots(info) {
+        let id = (std.num.parse_u64(d.key) ?? 0).to_u32()
+        let gid = std.num.parse_u64(d.text(["manifests", s.branch.clone(), "gid"])) ?? 0
+        if gid != 0 && (s.depot == 0 || s.depot == id) { found.push((id, gid)) }
+    }
+    if found.len() == 1 { return (found[0].0, if s.manifest != 0 { s.manifest } else { found[0].1 }) }
+    if found.len() > 1 { fail Error.SeveralDepots { app: s.app } }
+    if s.depot != 0 { fail Error.NotFound { what: "depot ${s.depot} on the ${s.branch} branch of app ${s.app}" } }
+    fail Error.NotFound { what: "anything to download on the ${s.branch} branch of app ${s.app}" }
+}
+
+/// The app's numbered depots.
+pub fn depots(info: Vdf) -> Vec<Vdf> {
+    let out: Vec<Vdf> = []
+    if info.children.len() == 0 { return out }
+    let app = info.children[0]
+    if app.find("depots") is .Some(i) {
+        for d in app.children[i].children { if (std.num.parse_u64(d.key) ?? 0) != 0 { out.push(d.clone()) } }
+    }
+    out
+}

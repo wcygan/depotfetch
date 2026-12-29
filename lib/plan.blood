@@ -1,0 +1,236 @@
+/// Works out what is missing from a folder and downloads it, many chunks at once.
+namespace depotfetch
+
+/// One chunk of one file, by its place in `Depot.files` and in that file's `chunks`.
+@derive(Copy, Eq, Hash)
+pub struct Part {
+    pub file: u32
+    pub chunk: u32
+}
+
+/// One place on disk that a chunk fills.
+@derive(Copy)
+priv struct Target {
+    priv part: Part
+    /// The next place holding the same bytes, as an index + 1, or 0.
+    priv next: u64
+}
+
+priv struct Group {
+    priv file: u32
+    priv chunks: Vec<u32>
+}
+
+/// What to do to a folder. All sizes are compressed bytes, as they travel.
+pub struct Plan {
+    priv dir: str
+    priv groups: Vec<Group>
+    priv targets: Vec<Target>
+    /// Indexes of the first target of each distinct chunk still to download.
+    priv wanted: Vec<u64>
+    /// Already right on disk.
+    pub reused: u64
+    /// Still to download.
+    pub missing: u64
+}
+
+pub fn Plan.is_complete(p: Plan) -> bool { p.wanted.is_empty() }
+
+priv fn disk(e: std.sys.IoError) -> Error { Error.Disk { detail: "$e" } }
+
+/// Plans to make `files` (indexes into `d.files`) whole under `dir`.
+pub fn Depot.plan_files(d: Depot, files: [u64], dir: str, workers: u64) -> Plan needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let groups: Vec<Group> = []
+    for f in files {
+        let all: Vec<u32> = []
+        for c in 0..d.files[f].chunks.len() { all.push(c.to_u32()) }
+        groups.push(Group { file: f.to_u32(), chunks: all })
+    }
+    plan(d, move groups, dir, workers)?
+}
+
+/// Plans to fetch only `parts`. Their files get their full length, with holes in between, so
+/// reading a hole gives zeros. Parts may repeat.
+pub fn Depot.plan_parts(d: Depot, parts: [Part], dir: str, workers: u64) -> Plan needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let groups: Vec<Group> = []
+    let place: Map<u32, u64> = Map.new()
+    let seen: Set<Part> = Set.new()
+    for p in parts {
+        if !seen.insert(p) { continue }
+        let at = place.lookup(p.file) ?? groups.len()
+        if at == groups.len() {
+            place.insert(p.file, at)
+            groups.push(Group { file: p.file, chunks: [] })
+        }
+        groups[at].chunks.push(p.chunk)
+    }
+    plan(d, move groups, dir, workers)?
+}
+
+/// Compares the folder with `groups`. A half-written file needs no bookkeeping: every chunk
+/// already on disk is checked against its SHA-1.
+priv fn plan(d: Depot, move groups: Vec<Group>, dir: str, workers: u64) -> Plan needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let checked = std.tasks.for_n_bounded(groups.len(), workers) { i => try present_chunks(d.files[groups[i].file.to_u64()], groups[i].chunks, dir) }
+    let targets: Vec<Target> = []
+    let wanted: Vec<u64> = []
+    let first: Map<(u64, u64, u32), u64> = Map.new()
+    let reused: u64 = 0
+    let missing: u64 = 0
+    for i in 0..groups.len() {
+        let have = match checked[i] {
+            .Ok(v) => v.clone(),
+            .Err(e) => fail e.clone(),
+        }
+        for c in 0..groups[i].chunks.len() {
+            let part = Part { file: groups[i].file, chunk: groups[i].chunks[c] }
+            let chunk = d.chunk(part)
+            if have.len() > c && have[c] {
+                reused += chunk.download
+                continue
+            }
+            targets.push(Target { part, next: 0 })
+            let me = targets.len() - 1
+            if first.lookup(sha_key(chunk.sha)) is .Some(head) {
+                targets[me].next = targets[head].next
+                targets[head].next = me + 1
+            } else {
+                missing += chunk.download
+                first.insert(sha_key(chunk.sha), me)
+                wanted.push(me)
+            }
+        }
+    }
+    Plan { dir: dir.clone(), groups, targets, wanted, reused, missing }
+}
+
+priv fn sha_key(sha: [u8; 20]) -> (u64, u64, u32) {
+    (std.bytes.load_u64_le(sha, 0), std.bytes.load_u64_le(sha, 8), std.bytes.load_u32_le(sha, 16))
+}
+
+/// Which of `file`'s `chunks` are already right on disk; empty when there is no file.
+priv fn present_chunks(file: DepotFile, chunks: [u32], dir: str) -> Vec<bool> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, file.path)
+    let out: Vec<bool> = []
+    try {
+        if !std.sys.Fs.exists(path)? { return out }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let buffer = std.bytes.Bytes.new()
+        for i in chunks {
+            let c = file.chunks[i.to_u64()]
+            buffer.clear()
+            if c.offset + c.size > size {
+                out.push(false)
+                continue
+            }
+            let _ = std.sys.Fs.read_at(fd, c.offset, c.size, mut buffer)?
+            out.push(buffer.len() == c.size && std.crypto.sha1(buffer.view_of()) == c.sha)
+        }
+    } catch { e => fail disk(e) }
+    out
+}
+
+/// Makes every folder and file, at full size, so workers can fill them in any order.
+priv fn prepare(d: Depot, p: Plan) needs { std.sys.Fs } fails { Error } {
+    let made: Set<str> = Set.new()
+    try {
+        for g in p.groups {
+            let f = d.files[g.file.to_u64()]
+            let path = std.path.join(p.dir, f.path)
+            let parent = std.path.parent(path) ?? p.dir.clone()
+            if made.insert(parent.clone()) { std.sys.Fs.make_dir_all(parent)? }
+            let mode: u32 = if f.executable { 0x1ed } else { 0x1a4 }
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, mode)?
+            defer std.sys.Fs.close_quiet(move fd)
+            if std.sys.Fs.size(fd)? != f.size { std.sys.Fs.truncate(fd, f.size)? }
+        }
+    } catch { e => fail disk(e) }
+}
+
+priv const PROGRESS_EVERY_MS: i64 = 80
+
+/// Downloads everything `p` is missing, `workers` chunks at a time. `on_progress` gets the
+/// compressed bytes received so far, on the calling thread. Set `cancel` to anything but 0 to stop
+/// with `Error.Cancelled`; whatever was written stays, and a new plan picks up from there.
+pub fn Depot.run(d: Depot, p: Plan, workers: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ())
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    prepare(d, p)?
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let finished: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let results = scope {
+        let all = fork {
+            defer finished.store(true, .Release)
+            std.tasks.for_n_bounded(workers, workers) { w => try work(d, p, w, next, done, failed, cancel) }
+        }
+        while !finished.load(.Acquire) {
+            on_progress(done.load(.Relaxed))
+            std.sys.Clock.sleep(std.time.millis(PROGRESS_EVERY_MS))
+        }
+        std.tasks.Task.join_ok(move all)
+    }
+    on_progress(done.load(.Relaxed))
+    for r in results { if r is .Err(e) { fail e.clone() } }
+}
+
+/// One worker: takes the next chunk until none are left or another worker fails.
+priv fn work(
+    d: Depot, p: Plan, worker: u64,
+    next: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>, cancel: std.sync.Atomic<u64>,
+) needs { http.Client, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let scratch = ChunkScratch.new()
+    while !failed.load(.Relaxed) {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= p.wanted.len() { return }
+        match try fetch_one(d, p, p.wanted[i], worker, cancel, mut scratch) {
+            .Ok(n) => { let _ = done.fetch_add(n, .Relaxed) },
+            .Err(e) => {
+                failed.store(true, .Relaxed)
+                fail e
+            },
+        }
+    }
+}
+
+/// Seven tries wait about 25 seconds in all, enough for Wi-Fi to come back.
+priv const ATTEMPTS: u64 = 7
+
+/// Downloads, checks and writes one chunk; returns its compressed size. Each retry asks another
+/// server.
+priv fn fetch_one(d: Depot, p: Plan, head: u64, worker: u64, cancel: std.sync.Atomic<u64>, mut scratch: ChunkScratch) -> u64
+    needs { http.Client, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let chunk = d.chunk(p.targets[head].part)
+    let name = std.enc.hex_str(chunk.sha)
+    let near = std.num.min(d.hosts.len(), 4)
+    let attempt: u64 = 0
+    loop {
+        if cancel.load(.Relaxed) != 0 { fail Error.Cancelled }
+        let host = d.hosts[if attempt == 0 { worker % near } else { (worker + attempt) % d.hosts.len() }]
+        let got = try {
+            let sealed = get_bytes("https://$host/depot/${d.id}/chunk/$name", chunk.download + 4096)?
+            decode_chunk(d.key, chunk.sha, chunk.size, sealed, mut scratch)?
+        }
+        let .Err(e) = got else { break }
+        attempt += 1
+        if attempt == ATTEMPTS { fail e }
+        // Short naps, so stopping never waits for a long pause to end.
+        for _nap in 0..(2 << attempt) {
+            if cancel.load(.Relaxed) != 0 { fail Error.Cancelled }
+            try { std.tasks.sleep(std.time.millis(100))? } catch { _ => fail Error.Cancelled }
+        }
+    }
+    let at = head + 1
+    while at != 0 {
+        let target = p.targets[at - 1]
+        let file = d.files[target.part.file.to_u64()]
+        try {
+            let fd = std.sys.Fs.open(std.path.join(p.dir, file.path), .WriteOnlyNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, file.chunks[target.part.chunk.to_u64()].offset, scratch.plain)?
+        } catch { e => fail disk(e) }
+        at = target.next
+    }
+    chunk.download
+}

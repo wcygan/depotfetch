@@ -1,0 +1,79 @@
+/// Valve's text key-value format, which describes an app's depots.
+namespace depotfetch
+
+pub struct Vdf {
+    pub key: str
+    pub value: str
+    pub children: Vec<Vdf>
+}
+
+priv const MAX_VDF_DEPTH: u64 = 64
+
+/// Parses a document into a nameless root holding its top-level entries.
+pub fn Vdf.parse(text: str) -> Vdf fails { Error } {
+    let at: u64 = 0
+    let children = vdf_block(text, mut at, 0)?
+    Vdf { key: "", value: "", children }
+}
+
+priv fn bad_vdf() -> Error { Error.BadManifest { detail: "unreadable app description" } }
+
+priv fn vdf_block(text: str, mut at: u64, depth: u64) -> Vec<Vdf> fails { Error } {
+    if depth > MAX_VDF_DEPTH { fail bad_vdf() }
+    let out: Vec<Vdf> = []
+    loop {
+        vdf_skip(text, mut at)
+        if at >= text.len() {
+            if depth > 0 { fail bad_vdf() }
+            break
+        }
+        if text.byte(at) == '}' {
+            if depth == 0 { fail bad_vdf() }
+            at += 1
+            break
+        }
+        let key = vdf_string(text, mut at)?
+        vdf_skip(text, mut at)
+        if at >= text.len() { fail bad_vdf() }
+        if text.byte(at) == '{' {
+            at += 1
+            out.push(Vdf { key, value: "", children: vdf_block(text, mut at, depth + 1)? })
+        } else {
+            out.push(Vdf { key, value: vdf_string(text, mut at)?, children: [] })
+        }
+    }
+    out
+}
+
+priv fn vdf_skip(text: str, mut at: u64) {
+    while at < text.len() && (text.byte(at) <= ' ') { at += 1 }
+}
+
+priv fn vdf_string(text: str, mut at: u64) -> str fails { Error } {
+    if at >= text.len() || text.byte(at) != '"' { fail bad_vdf() }
+    at += 1
+    let bytes = std.bytes.Bytes.new()
+    while at < text.len() && text.byte(at) != '"' {
+        if text.byte(at) == '\\' && at + 1 < text.len() {
+            at += 1
+            let c = text.byte(at)
+            bytes.push_byte(if c == 'n' { '\n' } else if c == 't' { '\t' } else { c })
+        } else { bytes.push_byte(text.byte(at)) }
+        at += 1
+    }
+    if at >= text.len() { fail bad_vdf() }
+    at += 1
+    try { bytes.to_str()? } catch { _ => fail bad_vdf() }
+}
+
+/// The index of the child called `key`, ignoring ASCII case.
+pub fn Vdf.find(v: Vdf, key: str) -> Option<u64> {
+    for i in 0..v.children.len() { if std.text.eq_ignore_ascii_case(v.children[i].key, key) { return .Some(i) } }
+    .None
+}
+
+/// The value at the end of `path`, or `""`.
+pub fn Vdf.text(v: Vdf, path: [str]) -> str {
+    if path.len == 0 { return v.value.clone() }
+    if v.find(path[0]) is .Some(i) { v.children[i].text(path[1..path.len]) } else { "" }
+}

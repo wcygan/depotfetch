@@ -1,0 +1,10 @@
+/// The `depotfetch` command.
+Package {
+    name: "depotfetch.cli"
+    version: "0.1.0"
+    entry: "depotfetch.cli.main"
+    deps: [
+        Dep { name: "depotfetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

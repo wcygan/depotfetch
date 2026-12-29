@@ -1,0 +1,44 @@
+/// Valve's download servers, and the file list they hold.
+namespace depotfetch
+
+@derive(std.Json)
+priv struct ContentReply { priv response: ContentList }
+@derive(std.Json)
+priv struct ContentList { priv servers: Vec<ContentServer> }
+@derive(std.Json)
+priv struct ContentServer {
+    priv host: str
+    priv type: str
+}
+
+/// Download servers near this computer, best first.
+pub fn content_hosts() -> Vec<str> needs { http.Client } fails { Error } {
+    let text = get_bytes("https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/?cell_id=0&max_servers=20", 1_048_576)?
+    let listed = try { std.json.decode<ContentReply>(std.text.from_utf8_slice(text)?)? } catch {
+        _ => fail Error.Network { detail: "Valve's download server list was unreadable" },
+    }
+    let out: Vec<str> = []
+    for s in listed.response.servers {
+        if (s.type == "SteamCache" || s.type == "CDN") && !out.contains(s.host) { out.push(s.host.clone()) }
+    }
+    if out.is_empty() { fail Error.Network { detail: "Valve listed no download servers" } }
+    out
+}
+
+pub fn fetch_manifest(hosts: [str], depot: u32, manifest: u64, code: u64, key: DepotKey) -> Manifest needs { http.Client } fails { Error } {
+    let last = Error.NotFound { what: "manifest $manifest" }
+    for i in 0..std.num.min(hosts.len, 4) {
+        match try get_bytes("https://${hosts[i]}/depot/$depot/manifest/$manifest/5/$code", 536_870_912) {
+            .Ok(packed) => {
+                let plain = try {
+                    let max: u64 = 1_073_741_824
+                    let limits = zip.Options { max_archive_bytes: max, max_entry_bytes: max, max_inflated_bytes: max, max_inflate_bytes: max }
+                    zip.Archive.from_bytes_with(packed, limits)?.bytes_at(0, limits)?
+                } catch { _ => fail bad_manifest("bad ZIP data") }
+                return Manifest.parse(plain, key)?
+            },
+            .Err(e) => last = e,
+        }
+    }
+    fail last
+}
