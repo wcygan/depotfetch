@@ -188,8 +188,7 @@ priv fn bar_text(done: u64, total: u64, speed: u64, left: str) -> str {
 }
 
 pub fn main() -> u8 {
-    let config = http.ClientReactorConfig { max_idle_per_host: 64, max_idle_total: 128, read_chunk_bytes: 262_144 }
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(config) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(depotfetch.CONNECTIONS) } {
         let args = std.os.args()
         try {
             if args.is_empty() || args.contains("-h") || args.contains("--help") {

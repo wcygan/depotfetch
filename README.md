@@ -37,6 +37,8 @@ let plan = depot.plan_parts(parts, "cs2", 8)?
 depot.run(plan, 8, cancel) { received => show(received, plan.missing) }?
 ```
 
+`depotfetch.Valve` is the same thing as a service, so your tests can run without a network.
+
 ## Good to know
 
 - Every downloaded part is checked against the SHA-1 in Valve's file list before it's written.

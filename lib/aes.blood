@@ -57,6 +57,8 @@ priv fn sub_word(sbox: [u8; 256], w: u32) -> u32 {
         | sbox[(w & 0xffu32).to_u64()].to_u32()
 }
 
+fn DepotKey.zero() -> DepotKey { DepotKey { round_keys: [0; 60], tables: [0; 1024], inverse: [0; 256] } }
+
 pub fn DepotKey.new(key: [u8]) -> DepotKey fails { Error } {
     if key.len != 32 { fail Error.BadKey }
     let sbox = make_sbox()

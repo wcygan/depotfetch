@@ -183,3 +183,32 @@ test "only the parts asked for are fetched, and stopping is prompt" {
     }
     }
 }
+
+priv layer PretendValve(text: str): Valve needs { std.sys.Fs } {
+    fn open(source: Source) -> Depot fails { Error } {
+        let all: Vec<u8> = std.bytes.of_str(text)
+        let sha = std.crypto.sha1(all)
+        Depot.from_files(source.depot, 7, [DepotFile {
+            path: "a.txt", size: all.len(), executable: false,
+            chunks: [Chunk { sha, offset: 0, size: all.len(), download: 5 }],
+        }])
+    }
+    fn run(depot: Depot, plan: Plan, workers: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ()) fails { Error } {
+        assert plan.missing_parts() == [Part { file: 0, chunk: 0 }]
+        std.sys.write_text(std.path.join(plan.dir, "a.txt"), text) ?? {}
+        on_progress(plan.missing)
+    }
+}
+
+test "a program can swap the network for its own stand-in" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.Tasks.Deterministic, PretendValve("hello") } {
+    let tmp = std.r#test.TempDir.with_prefix("depotfetch")?
+    defer tmp.close_quiet()
+    let d = Valve.open(Source { app: 1, depot: 2 })?
+    let plan = d.plan_files([0], tmp.path(), 1)?
+    let got: u64 = 0
+    Valve.run(d, plan, 1, std.sync.Atomic.new(0), { n => got = n })?
+    assert got == 5
+    assert d.plan_files([0], tmp.path(), 1)?.is_complete()
+    }
+}

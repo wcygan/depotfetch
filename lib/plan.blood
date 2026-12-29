@@ -23,7 +23,8 @@ priv struct Group {
 
 /// What to do to a folder. All sizes are compressed bytes, as they travel.
 pub struct Plan {
-    priv dir: str
+    /// The folder this plan fills.
+    pub dir: str
     priv groups: Vec<Group>
     priv targets: Vec<Target>
     /// Indexes of the first target of each distinct chunk still to download.
@@ -35,6 +36,9 @@ pub struct Plan {
 }
 
 pub fn Plan.is_complete(p: Plan) -> bool { p.wanted.is_empty() }
+
+/// Every place still to be filled, for a stand-in [[Valve]] that writes its own data.
+pub fn Plan.missing_parts(p: Plan) -> Vec<Part> { [t.part for t in p.targets] }
 
 priv fn disk(e: std.sys.IoError) -> Error { Error.Disk { detail: "$e" } }
 

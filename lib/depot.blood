@@ -18,7 +18,11 @@ pub struct Depot {
     priv hosts: Vec<str>
 }
 
-/// For tests: a depot that never talked to Valve.
+/// A depot built by hand. It can make plans, but has no servers to download from.
+pub fn Depot.from_files(id: u32, manifest: u64, move files: Vec<DepotFile>) -> Depot {
+    Depot { id, manifest, files, key: DepotKey.zero(), hosts: [] }
+}
+
 fn Depot.offline(id: u32, move files: Vec<DepotFile>, move key: DepotKey, move hosts: Vec<str>) -> Depot {
     Depot { id, manifest: 0, files, key, hosts }
 }
