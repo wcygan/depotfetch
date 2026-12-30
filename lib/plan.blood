@@ -154,20 +154,26 @@ priv fn prepare(d: Depot, p: Plan) needs { std.sys.Fs } fails { Error } {
 
 priv const PROGRESS_EVERY_MS: i64 = 80
 
-/// Downloads everything `p` is missing, `workers` chunks at a time. `on_progress` gets the
+/// Workers per download. Those not downloading unpack and write what has arrived, so a connection
+/// never waits for the processor.
+priv const WORKERS_PER_DOWNLOAD: u64 = 2
+
+/// Downloads everything `p` is missing, `downloads` chunks at a time. `on_progress` gets the
 /// compressed bytes received so far, on the calling thread. Set `cancel` to anything but 0 to stop
 /// with `Error.Cancelled`; whatever was written stays, and a new plan picks up from there.
-pub fn Depot.run(d: Depot, p: Plan, workers: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ())
+pub fn Depot.run(d: Depot, p: Plan, downloads: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ())
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     prepare(d, p)?
     let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let finished: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let slots = std.sync.Semaphore.new(downloads)
+    let workers = downloads * WORKERS_PER_DOWNLOAD
     let results = scope {
         let all = fork {
             defer finished.store(true, .Release)
-            std.tasks.for_n_bounded(workers, workers) { w => try work(d, p, w, next, done, failed, cancel) }
+            std.tasks.for_n_bounded(workers, workers) { w => try work(d, p, w, slots, next, done, failed, cancel) }
         }
         while !finished.load(.Acquire) {
             on_progress(done.load(.Relaxed))
@@ -181,14 +187,14 @@ pub fn Depot.run(d: Depot, p: Plan, workers: u64, cancel: std.sync.Atomic<u64>, 
 
 /// One worker: takes the next chunk until none are left or another worker fails.
 priv fn work(
-    d: Depot, p: Plan, worker: u64,
+    d: Depot, p: Plan, worker: u64, slots: std.sync.Semaphore,
     next: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>, cancel: std.sync.Atomic<u64>,
 ) needs { http.Client, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let scratch = ChunkScratch.new()
     while !failed.load(.Relaxed) {
         let i = next.fetch_add(1, .Relaxed)
         if i >= p.wanted.len() { return }
-        match try fetch_one(d, p, p.wanted[i], worker, cancel, mut scratch) {
+        match try fetch_one(d, p, p.wanted[i], worker, slots, cancel, mut scratch) {
             .Ok(n) => { let _ = done.fetch_add(n, .Relaxed) },
             .Err(e) => {
                 failed.store(true, .Relaxed)
@@ -203,7 +209,7 @@ priv const ATTEMPTS: u64 = 7
 
 /// Downloads, checks and writes one chunk; returns its compressed size. Each retry asks another
 /// server.
-priv fn fetch_one(d: Depot, p: Plan, head: u64, worker: u64, cancel: std.sync.Atomic<u64>, mut scratch: ChunkScratch) -> u64
+priv fn fetch_one(d: Depot, p: Plan, head: u64, worker: u64, slots: std.sync.Semaphore, cancel: std.sync.Atomic<u64>, mut scratch: ChunkScratch) -> u64
     needs { http.Client, std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let chunk = d.chunk(p.targets[head].part)
     let name = std.enc.hex_str(chunk.sha)
@@ -213,7 +219,7 @@ priv fn fetch_one(d: Depot, p: Plan, head: u64, worker: u64, cancel: std.sync.At
         if cancel.load(.Relaxed) != 0 { fail Error.Cancelled }
         let host = d.hosts[if attempt == 0 { worker % near } else { (worker + attempt) % d.hosts.len() }]
         let got = try {
-            let sealed = get_bytes("https://$host/depot/${d.id}/chunk/$name", chunk.download + 4096)?
+            let sealed = slots.with_permit(1) { get_bytes("https://$host/depot/${d.id}/chunk/$name", chunk.download + 4096)? }
             decode_chunk(d.key, chunk.sha, chunk.size, sealed, mut scratch)?
         }
         let .Err(e) = got else { break }

@@ -193,7 +193,7 @@ priv layer PretendValve(text: str): Valve needs { std.sys.Fs } {
             chunks: [Chunk { sha, offset: 0, size: all.len(), download: 5 }],
         }])
     }
-    fn run(depot: Depot, plan: Plan, workers: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ()) fails { Error } {
+    fn run(depot: Depot, plan: Plan, downloads: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ()) fails { Error } {
         assert plan.missing_parts() == [Part { file: 0, chunk: 0 }]
         std.sys.write_text(std.path.join(plan.dir, "a.txt"), text) ?? {}
         on_progress(plan.missing)

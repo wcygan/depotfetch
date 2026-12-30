@@ -5,15 +5,15 @@ pub shareable service Valve {
     /// See [[Depot.open]].
     fn open(source: Source) -> Depot fails { Error };
     /// See [[Depot.run]].
-    fn run(depot: Depot, plan: Plan, workers: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ()) fails { Error };
+    fn run(depot: Depot, plan: Plan, downloads: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ()) fails { Error };
 }
 
 /// The real network.
 pub layer Valve.OverHttp: Valve
     needs { http.Client, http.HostLookup, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
     fn open(source: Source) -> Depot fails { Error } { Depot.open(source)? }
-    fn run(depot: Depot, plan: Plan, workers: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ()) fails { Error } {
-        depot.run(plan, workers, cancel, on_progress)?
+    fn run(depot: Depot, plan: Plan, downloads: u64, cancel: std.sync.Atomic<u64>, on_progress: |u64| -> ()) fails { Error } {
+        depot.run(plan, downloads, cancel, on_progress)?
     }
 }
 
